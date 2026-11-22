@@ -92,7 +92,7 @@
     <properties>
 
         <!-- Spring AI Alibaba Version (KLD 定制版) -->
-        <revision>2.0.2-SNAPSHOT</revision>
+        <revision>2.1.0-SNAPSHOT</revision>
 
         <!-- Maven project basic config -->
         <java.version>25</java.version>
