@@ -26,6 +26,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
@@ -62,6 +64,9 @@ import static java.util.Objects.requireNonNull;
  *     )
  *     CREATE UNIQUE INDEX IDX_GRAPH_THREAD_ACTIVE_NAME
  *          ON GRAPH_THREAD(active_thread_name)
+ *
+ *     CREATE INDEX IDX_GRAPH_THREAD_NAME
+ *          ON GRAPH_THREAD(thread_name)
  *
  *     CREATE TABLE GRAPH_CHECKPOINT (
  *          checkpoint_seq BIGINT NOT NULL AUTO_INCREMENT UNIQUE,
@@ -118,6 +123,16 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 	private static final String INDEX_THREAD_TABLE = """
 			CREATE UNIQUE INDEX IDX_GRAPH_THREAD_ACTIVE_NAME
 			  ON GRAPH_THREAD(active_thread_name)
+		""";
+
+	/**
+	 * Every statement of this saver looks threads up by {@code thread_name}. The unique index
+	 * on the generated column above cannot serve those lookups, so without this index they
+	 * scan the whole table and, under REPEATABLE READ, lock every row they read.
+	 */
+	private static final String INDEX_THREAD_NAME = """
+			CREATE INDEX IDX_GRAPH_THREAD_NAME
+			  ON GRAPH_THREAD(thread_name)
 			""";
 
 	private static final String CREATE_CHECKPOINT_TABLE = """
@@ -172,11 +187,23 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			ON DUPLICATE KEY UPDATE thread_id = thread_id
 			""";
 
+	/**
+	 * Reads the thread with a plain (non-locking) statement. The checkpoint insert used to be
+	 * an {@code INSERT ... SELECT ... FROM GRAPH_THREAD WHERE thread_name = ?}: under
+	 * REPEATABLE READ that takes shared locks on every row it reads, while the upsert right
+	 * before it already holds the exclusive lock on the thread's own row. Two instances
+	 * saving checkpoints at the same time therefore always deadlocked one of them, and the
+	 * failed save aborted the running graph (production incident, 2026-11-27).
+	 */
+	private static final String SELECT_ACTIVE_THREAD_ID = """
+			SELECT thread_id FROM GRAPH_THREAD
+			WHERE thread_name = ? AND is_released = FALSE
+			LIMIT 1
+			""";
+
 	private static final String INSERT_CHECKPOINT = """
 			INSERT INTO GRAPH_CHECKPOINT(checkpoint_id, thread_id, node_id, next_node_id, state_data)
-			SELECT ?, thread_id, ?, ?, ?
-			FROM GRAPH_THREAD
-			WHERE thread_name = ? AND is_released = FALSE
+			VALUES (?, ?, ?, ?, ?)
 			""";
 
 	private static final String UPDATE_CHECKPOINT = """
@@ -189,6 +216,27 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			  c.state_data = ?
 			WHERE t.thread_name = ? AND t.is_released != TRUE
 			  AND c.checkpoint_id = ?
+			""";
+
+	/**
+	 * Identifies the row a replacement takes over. A plain read on purpose: it only looks
+	 * the row up, the delete in {@link #replaceCheckpoint} is what claims it.
+	 */
+	private static final String SELECT_CHECKPOINT_TO_REPLACE = """
+			SELECT c.thread_id, c.checkpoint_seq, c.saved_at
+			FROM GRAPH_CHECKPOINT c
+			  INNER JOIN GRAPH_THREAD t ON c.thread_id = t.thread_id
+			WHERE t.thread_name = ? AND t.is_released != TRUE
+			  AND c.checkpoint_id = ?
+			""";
+
+	private static final String DELETE_CHECKPOINT_BY_ID = """
+			DELETE FROM GRAPH_CHECKPOINT WHERE checkpoint_id = ?
+			""";
+
+	private static final String INSERT_REPLACEMENT_CHECKPOINT = """
+			INSERT INTO GRAPH_CHECKPOINT(checkpoint_seq, checkpoint_id, thread_id, node_id, next_node_id, state_data, saved_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
 			""";
 
 	private static final String SELECT_CHECKPOINTS = """
@@ -314,6 +362,77 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		}
 	}
 
+	/**
+	 * MySQL error code of a deadlock: InnoDB rolled the transaction back to break a lock
+	 * cycle, so the only thing left to do is to run it again.
+	 */
+	private static final int ER_LOCK_DEADLOCK = 1213;
+
+	/** How many times a transaction is repeated after a deadlock before the failure is reported. */
+	private static final int MAX_DEADLOCK_RETRIES = 4;
+
+	/** Process-wide number of transactions that had to be repeated after a deadlock. */
+	static final AtomicInteger DEADLOCK_RETRIES = new AtomicInteger();
+
+	/** A unit of work that owns one database transaction. */
+	@FunctionalInterface
+	private interface Transaction {
+
+		void run() throws Exception;
+
+	}
+
+	private static boolean isDeadlock(Throwable error) {
+		for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+			if (cause instanceof SQLException sqlException
+					&& (sqlException.getErrorCode() == ER_LOCK_DEADLOCK || "40001".equals(sqlException.getSQLState()))) {
+				return true;
+			}
+			if (cause.getCause() == cause) {
+				break;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Repeats a transaction when MySQL reports a deadlock.
+	 * <p>
+	 * The deadlocks that several instances could run into on every save are gone: saving no
+	 * longer locks the whole thread table (see {@link #SELECT_ACTIVE_THREAD_ID}) and no
+	 * longer rewrites keys in place (see {@link #replaceCheckpoint}). What is left is
+	 * inherent to the schema: inserting into a unique index right after the old entry was
+	 * deleted (a thread name used before, a checkpoint re-inserted under a new id) has to
+	 * wait for InnoDB's purge of that entry, and two such inserts running at the same time
+	 * are reported as a deadlock. InnoDB's documentation is explicit that this
+	 * is not an error condition; the transaction just has to be run again.
+	 * </p>
+	 */
+	private void runRetryingOnDeadlock(String what, Transaction transaction) throws Exception {
+		for (int attempt = 1;; attempt++) {
+			try {
+				transaction.run();
+				return;
+			}
+			catch (Exception ex) {
+				if (attempt > MAX_DEADLOCK_RETRIES || !isDeadlock(ex)) {
+					throw ex;
+				}
+				DEADLOCK_RETRIES.incrementAndGet();
+				long backoffMillis = 20L * attempt;
+				log.warn("Deadlock while {}, running the transaction again ({}/{}) after {} ms", what, attempt,
+						MAX_DEADLOCK_RETRIES, backoffMillis);
+				try {
+					Thread.sleep(backoffMillis);
+				}
+				catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+					throw ex;
+				}
+			}
+		}
+	}
+
 	private String encodeState(Map<String, Object> data) throws IOException {
 		var binaryData = stateSerializer.dataToBytes(data);
 		var base64Data = Base64.getEncoder().encodeToString(binaryData);
@@ -346,6 +465,7 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 				ensureActiveThreadNameColumn(connection);
 				ensureCheckpointSequenceColumn(connection);
 				replaceThreadIndex(statement);
+				createIndexIfAbsent(statement, INDEX_THREAD_NAME);
 				createIndexIfAbsent(statement, INDEX_CHECKPOINT_THREAD_SEQUENCE);
 			}
 		}
@@ -476,22 +596,42 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 
 	@Override
 	protected void insertCheckpoint(String threadName, Checkpoint checkpoint) throws Exception {
+		// Creating the thread row is the step that can still deadlock (thread names used
+		// before), see runRetryingOnDeadlock.
+		runRetryingOnDeadlock(format("inserting checkpoint %s for thread %s", checkpoint.getId(), threadName),
+				() -> insertCheckpointOnce(threadName, checkpoint));
+	}
+
+	private void insertCheckpointOnce(String threadName, Checkpoint checkpoint) throws Exception {
 		Connection conn = null;
 		try (Connection ignored = conn = dataSource.getConnection()) {
 			conn.setAutoCommit(false);
 
 			try (PreparedStatement upsertStatement = conn.prepareStatement(UPSERT_THREAD);
+					PreparedStatement selectThreadStatement = conn.prepareStatement(SELECT_ACTIVE_THREAD_ID);
 					PreparedStatement insertCheckpointStatement = conn.prepareStatement(INSERT_CHECKPOINT)) {
 
 				upsertStatement.setString(1, UUID.randomUUID().toString());
 				upsertStatement.setString(2, threadName);
 				upsertStatement.execute();
 
+				// The upsert above guarantees an active row with this name in the current
+				// transaction; reading it without INSERT ... SELECT keeps the shared locks
+				// off the other threads' rows (see SELECT_ACTIVE_THREAD_ID).
+				String threadId;
+				selectThreadStatement.setString(1, threadName);
+				try (ResultSet resultSet = selectThreadStatement.executeQuery()) {
+					if (!resultSet.next()) {
+						throw new SQLException(format("No active thread named '%s' after the upsert", threadName));
+					}
+					threadId = resultSet.getString(1);
+				}
+
 				insertCheckpointStatement.setString(1, checkpoint.getId());
-				insertCheckpointStatement.setString(2, checkpoint.getNodeId());
-				insertCheckpointStatement.setString(3, checkpoint.getNextNodeId());
-				insertCheckpointStatement.setString(4, encodeState(checkpoint.getState()));
-				insertCheckpointStatement.setString(5, threadName);
+				insertCheckpointStatement.setString(2, threadId);
+				insertCheckpointStatement.setString(3, checkpoint.getNodeId());
+				insertCheckpointStatement.setString(4, checkpoint.getNextNodeId());
+				insertCheckpointStatement.setString(5, encodeState(checkpoint.getState()));
 				insertCheckpointStatement.execute();
 			}
 
@@ -505,8 +645,16 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		}
 	}
 
-	@Override
-	protected void updateCheckpoint(String threadName, String checkpointId, Checkpoint checkpoint) throws Exception {
+	/**
+	 * Updates the checkpoint in place while it keeps its id.
+	 * <p>
+	 * This is what the graph engine does when state is updated: the checkpoint keeps its
+	 * id, so no key changes and no index entry is rewritten. See {@link #replaceCheckpoint}
+	 * for the case of a new id.
+	 * </p>
+	 */
+	private void updateCheckpointInPlace(String threadName, String checkpointId, Checkpoint checkpoint)
+			throws Exception {
 		Connection conn = null;
 		try (Connection ignored = conn = dataSource.getConnection()) {
 			conn.setAutoCommit(false);
@@ -533,6 +681,83 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			rollback(conn, checkpoint, threadName);
 			throw new Exception("Unable to update checkpoint", ex);
 		}
+	}
+
+	/**
+	 * Replaces the checkpoint row when the update gives it a new id.
+	 * <p>
+	 * {@code checkpoint_id} is the primary key, so changing it with an UPDATE rewrites every
+	 * secondary index entry of the row. For the unique {@code checkpoint_seq} index that
+	 * rewrite includes a duplicate-key scan which takes a gap lock on the next entry: two
+	 * instances saving checkpoints at the same time each hold the gap the other needs to
+	 * insert into, and one of them deadlocks (reproduced by {@code MysqlSaverConcurrencyTest},
+	 * 2026-11-27). Deleting the old row and inserting the new one rewrites no existing key.
+	 * Sequence number and {@code saved_at} are carried over, so the checkpoint keeps its
+	 * place in the thread's history.
+	 * </p>
+	 */
+	private void replaceCheckpoint(String threadName, String checkpointId, Checkpoint checkpoint) throws Exception {
+		Connection conn = null;
+		try (Connection ignored = conn = dataSource.getConnection()) {
+			String encodedState = encodeState(checkpoint.getState());
+			conn.setAutoCommit(false);
+
+			String threadId;
+			long sequence;
+			Timestamp savedAt;
+			try (PreparedStatement selectStatement = conn.prepareStatement(SELECT_CHECKPOINT_TO_REPLACE)) {
+				selectStatement.setString(1, threadName);
+				selectStatement.setString(2, checkpointId);
+				try (ResultSet resultSet = selectStatement.executeQuery()) {
+					if (!resultSet.next()) {
+						conn.rollback();
+						throw new NoSuchElementException(format("Checkpoint with id %s not found!", checkpointId));
+					}
+					threadId = resultSet.getString(1);
+					sequence = resultSet.getLong(2);
+					savedAt = resultSet.getTimestamp(3);
+				}
+			}
+
+			try (PreparedStatement deleteStatement = conn.prepareStatement(DELETE_CHECKPOINT_BY_ID);
+					PreparedStatement insertStatement = conn.prepareStatement(INSERT_REPLACEMENT_CHECKPOINT)) {
+				deleteStatement.setString(1, checkpointId);
+				int rowsAffected = deleteStatement.executeUpdate();
+				if (rowsAffected == 0) {
+					conn.rollback();
+					throw new NoSuchElementException(format("Checkpoint with id %s not found!", checkpointId));
+				}
+
+				insertStatement.setLong(1, sequence);
+				insertStatement.setString(2, checkpoint.getId());
+				insertStatement.setString(3, threadId);
+				insertStatement.setString(4, checkpoint.getNodeId());
+				insertStatement.setString(5, checkpoint.getNextNodeId());
+				insertStatement.setString(6, encodedState);
+				insertStatement.setTimestamp(7, savedAt);
+				insertStatement.execute();
+			}
+
+			conn.commit();
+			log.debug("Checkpoint with id {} for thread {} updated successfully.", checkpoint.getId(), threadName);
+		}
+		catch (SQLException | IOException ex) {
+			log.error("Error updating checkpoint with id {} in thread {}", checkpoint.getId(), threadName, ex);
+			rollback(conn, checkpoint, threadName);
+			throw new Exception("Unable to update checkpoint", ex);
+		}
+	}
+
+	@Override
+	protected void updateCheckpoint(String threadName, String checkpointId, Checkpoint checkpoint) throws Exception {
+		if (checkpoint.getId().equals(checkpointId)) {
+			updateCheckpointInPlace(threadName, checkpointId, checkpoint);
+			return;
+		}
+		// Re-inserting under the new id competes with InnoDB's purge of the deleted row's
+		// unique entry, which MySQL reports as a deadlock, see runRetryingOnDeadlock.
+		runRetryingOnDeadlock(format("replacing checkpoint %s with %s for thread %s", checkpointId,
+				checkpoint.getId(), threadName), () -> replaceCheckpoint(threadName, checkpointId, checkpoint));
 	}
 
 	@Override
