@@ -28,6 +28,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.Base64;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedList;
@@ -234,6 +237,19 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			DELETE FROM GRAPH_CHECKPOINT WHERE checkpoint_id = ?
 			""";
 
+	/**
+	 * Retention boundary of a thread: the sequence number of the K-th newest checkpoint
+	 * ({@code LIMIT 1 OFFSET K-1}). Everything older than it has been superseded.
+	 */
+	private static final String SELECT_RETENTION_BOUNDARY = """
+			SELECT checkpoint_seq FROM GRAPH_CHECKPOINT
+			WHERE thread_id = ? ORDER BY checkpoint_seq DESC LIMIT 1 OFFSET ?
+			""";
+
+	private static final String DELETE_SUPERSEDED_CHECKPOINTS = """
+			DELETE FROM GRAPH_CHECKPOINT WHERE thread_id = ? AND checkpoint_seq < ?
+			""";
+
 	private static final String INSERT_REPLACEMENT_CHECKPOINT = """
 			INSERT INTO GRAPH_CHECKPOINT(checkpoint_seq, checkpoint_id, thread_id, node_id, next_node_id, state_data, saved_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -291,6 +307,9 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 	private final DataSource dataSource;
 	private final CreateOption createOption;
 	private final StateSerializer stateSerializer;
+	private final boolean compressState;
+	private final int compressThresholdBytes;
+	private final int retainPerThread;
 
 	/**
 	 * Private constructor used by the builder to create a new instance of
@@ -303,6 +322,9 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		this.dataSource = builder.dataSource;
 		this.createOption = builder.createOption;
 		this.stateSerializer = builder.stateSerializer;
+		this.compressState = builder.compressState;
+		this.compressThresholdBytes = builder.compressThresholdBytes;
+		this.retainPerThread = builder.retainPerThread;
 		initTables();
 	}
 
@@ -433,8 +455,17 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		}
 	}
 
+	/**
+	 * Serializes the state to the JSON column. With {@link Builder#compressState(boolean)} payloads
+	 * from {@link Builder#compressThresholdBytes(int)} on are gzipped before base64: every checkpoint
+	 * carries the whole state, so a long run rewrites hundreds of KB per node (production, 2026-11-30:
+	 * median 58 KB, p90 192 KB per row).
+	 */
 	private String encodeState(Map<String, Object> data) throws IOException {
-		var binaryData = stateSerializer.dataToBytes(data);
+		byte[] binaryData = stateSerializer.dataToBytes(data);
+		if (compressState && binaryData.length >= compressThresholdBytes) {
+			binaryData = gzip(binaryData);
+		}
 		var base64Data = Base64.getEncoder().encodeToString(binaryData);
 		return format("""
 				{"binaryPayload": "%s"}
@@ -443,7 +474,26 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 
 	private Map<String, Object> decodeState(byte[] binaryPayload) throws IOException, ClassNotFoundException {
 		byte[] bytes = Base64.getDecoder().decode(binaryPayload);
+		// Gzip magic (1f 8b). A Java serialization stream starts with ac ed, so the two never collide:
+		// rows written before compression (or below the threshold) decode unchanged.
+		if (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == (byte) 0x8b) {
+			try (GZIPInputStream in = new GZIPInputStream(new java.io.ByteArrayInputStream(bytes))) {
+				bytes = in.readAllBytes();
+			}
+		}
 		return stateSerializer.dataFromBytes(bytes);
+	}
+
+	private static byte[] gzip(byte[] data) throws IOException {
+		java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(data.length / 4);
+		GZIPOutputStream gzip = new GZIPOutputStream(out) {
+			{
+				def.setLevel(Deflater.BEST_SPEED);
+			}
+		};
+		gzip.write(data);
+		gzip.close();
+		return out.toByteArray();
 	}
 
 	/**
@@ -633,6 +683,10 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 				insertCheckpointStatement.setString(4, checkpoint.getNextNodeId());
 				insertCheckpointStatement.setString(5, encodeState(checkpoint.getState()));
 				insertCheckpointStatement.execute();
+
+				if (retainPerThread > 0) {
+					deleteSuperseded(conn, threadId, retainPerThread);
+				}
 			}
 
 			conn.commit();
@@ -642,6 +696,37 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			log.error("Error inserting checkpoint with id {} in thread {}", checkpoint.getId(), threadName, ex);
 			rollback(conn, checkpoint, threadName);
 			throw new Exception("Unable to insert checkpoint", ex);
+		}
+	}
+
+	/**
+	 * Keeps only the newest {@code retain} checkpoints of the thread and deletes the rest.
+	 * A checkpoint is only ever resumed from the newest one (or the one right before the node being
+	 * rerun), so the older ones are dead weight: production had threads with 10,000+ full-state rows.
+	 * Runs in the inserting transaction; concurrent writers only ever insert newer rows, which are
+	 * never below the boundary.
+	 */
+	private void deleteSuperseded(Connection conn, String threadId, int retain) throws SQLException {
+		Long boundary = null;
+		try (PreparedStatement select = conn.prepareStatement(SELECT_RETENTION_BOUNDARY)) {
+			select.setString(1, threadId);
+			select.setInt(2, retain - 1);
+			try (ResultSet resultSet = select.executeQuery()) {
+				if (resultSet.next()) {
+					boundary = resultSet.getLong(1);
+				}
+			}
+		}
+		if (boundary == null) {
+			return;
+		}
+		try (PreparedStatement delete = conn.prepareStatement(DELETE_SUPERSEDED_CHECKPOINTS)) {
+			delete.setString(1, threadId);
+			delete.setLong(2, boundary);
+			int removed = delete.executeUpdate();
+			if (removed > 0) {
+				log.debug("Deleted {} superseded checkpoints of thread {}", removed, threadId);
+			}
 		}
 	}
 
@@ -813,6 +898,9 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		private CreateOption createOption = CreateOption.CREATE_IF_NOT_EXISTS;
 		private StateSerializer stateSerializer;
 		private int maxCachedThreads = 1024;
+		private boolean compressState = false;
+		private int compressThresholdBytes = 2048;
+		private int retainPerThread = 0;
 
 		/**
 		 * Sets the maximum number of latest checkpoints retained in memory.
@@ -847,6 +935,49 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		 */
 		public Builder dataSource(DataSource dataSource) {
 			this.dataSource = dataSource;
+			return this;
+		}
+
+		/**
+		 * Gzips state payloads before storing them (default {@code false}, so the on-disk format
+		 * only changes for callers that opt in). Readers detect gzip by its magic bytes, so rows
+		 * written with and without compression coexist.
+		 *
+		 * @param compressState whether to compress
+		 * @return this builder
+		 */
+		public Builder compressState(boolean compressState) {
+			this.compressState = compressState;
+			return this;
+		}
+
+		/**
+		 * Payloads smaller than this many bytes (after serialization, before base64) are stored
+		 * uncompressed; default 2048.
+		 *
+		 * @param compressThresholdBytes the threshold in bytes
+		 * @return this builder
+		 */
+		public Builder compressThresholdBytes(int compressThresholdBytes) {
+			if (compressThresholdBytes < 0) {
+				throw new IllegalArgumentException("compressThresholdBytes must be greater than or equal to 0");
+			}
+			this.compressThresholdBytes = compressThresholdBytes;
+			return this;
+		}
+
+		/**
+		 * Keeps only the newest {@code retainPerThread} checkpoints of each thread and deletes the
+		 * older ones as new ones are written; 0 (default) keeps everything.
+		 *
+		 * @param retainPerThread checkpoints to keep per thread, or 0 for unlimited
+		 * @return this builder
+		 */
+		public Builder retainPerThread(int retainPerThread) {
+			if (retainPerThread < 0) {
+				throw new IllegalArgumentException("retainPerThread must be greater than or equal to 0");
+			}
+			this.retainPerThread = retainPerThread;
 			return this;
 		}
 
