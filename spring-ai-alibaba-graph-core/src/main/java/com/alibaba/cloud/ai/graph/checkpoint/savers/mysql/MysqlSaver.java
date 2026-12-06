@@ -27,18 +27,23 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import javax.sql.DataSource;
 
@@ -250,6 +255,22 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			DELETE FROM GRAPH_CHECKPOINT WHERE thread_id = ? AND checkpoint_seq < ?
 			""";
 
+	/**
+	 * The same cut as {@link #DELETE_SUPERSEDED_CHECKPOINTS}, minus the newest checkpoint that leads into each
+	 * retained node (see {@link Builder#retainBeforeNodes}). MySQL rejects a subquery on the delete target in
+	 * the WHERE clause ({@code ERROR 1093}), so the sequence numbers to keep come from a joined derived table.
+	 */
+	private static final String DELETE_SUPERSEDED_KEEPING_RETAINED_NODES = """
+			DELETE c FROM GRAPH_CHECKPOINT c
+			  LEFT JOIN (
+			    SELECT MAX(checkpoint_seq) AS keep_seq
+			    FROM GRAPH_CHECKPOINT
+			    WHERE thread_id = ? AND next_node_id IN (%s)
+			    GROUP BY next_node_id
+			  ) k ON k.keep_seq = c.checkpoint_seq
+			WHERE c.thread_id = ? AND c.checkpoint_seq < ? AND k.keep_seq IS NULL
+			""";
+
 	private static final String INSERT_REPLACEMENT_CHECKPOINT = """
 			INSERT INTO GRAPH_CHECKPOINT(checkpoint_seq, checkpoint_id, thread_id, node_id, next_node_id, state_data, saved_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -310,6 +331,8 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 	private final boolean compressState;
 	private final int compressThresholdBytes;
 	private final int retainPerThread;
+	/** Node ids whose newest leading-in checkpoint is never superseded; empty when the option is off */
+	private final Set<String> retainBeforeNodes;
 
 	/**
 	 * Private constructor used by the builder to create a new instance of
@@ -325,6 +348,7 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		this.compressState = builder.compressState;
 		this.compressThresholdBytes = builder.compressThresholdBytes;
 		this.retainPerThread = builder.retainPerThread;
+		this.retainBeforeNodes = Set.copyOf(builder.retainBeforeNodes);
 		initTables();
 	}
 
@@ -700,7 +724,8 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 	}
 
 	/**
-	 * Keeps only the newest {@code retain} checkpoints of the thread and deletes the rest.
+	 * Keeps only the newest {@code retain} checkpoints of the thread and deletes the rest, except for the
+	 * newest checkpoint leading into each retained node (see {@link Builder#retainBeforeNodes}).
 	 * A checkpoint is only ever resumed from the newest one (or the one right before the node being
 	 * rerun), so the older ones are dead weight: production had threads with 10,000+ full-state rows.
 	 * Runs in the inserting transaction; concurrent writers only ever insert newer rows, which are
@@ -720,9 +745,21 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		if (boundary == null) {
 			return;
 		}
-		try (PreparedStatement delete = conn.prepareStatement(DELETE_SUPERSEDED_CHECKPOINTS)) {
-			delete.setString(1, threadId);
-			delete.setLong(2, boundary);
+		boolean keepingRetainedNodes = !retainBeforeNodes.isEmpty();
+		String sql = keepingRetainedNodes
+				? DELETE_SUPERSEDED_KEEPING_RETAINED_NODES
+					.formatted(String.join(", ", Collections.nCopies(retainBeforeNodes.size(), "?")))
+				: DELETE_SUPERSEDED_CHECKPOINTS;
+		try (PreparedStatement delete = conn.prepareStatement(sql)) {
+			int parameter = 1;
+			if (keepingRetainedNodes) {
+				delete.setString(parameter++, threadId);
+				for (String nodeId : retainBeforeNodes) {
+					delete.setString(parameter++, nodeId);
+				}
+			}
+			delete.setString(parameter++, threadId);
+			delete.setLong(parameter, boundary);
 			int removed = delete.executeUpdate();
 			if (removed > 0) {
 				log.debug("Deleted {} superseded checkpoints of thread {}", removed, threadId);
@@ -901,6 +938,7 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		private boolean compressState = false;
 		private int compressThresholdBytes = 2048;
 		private int retainPerThread = 0;
+		private Set<String> retainBeforeNodes = Set.of();
 
 		/**
 		 * Sets the maximum number of latest checkpoints retained in memory.
@@ -978,6 +1016,27 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 				throw new IllegalArgumentException("retainPerThread must be greater than or equal to 0");
 			}
 			this.retainPerThread = retainPerThread;
+			return this;
+		}
+
+		/**
+		 * In addition to the newest {@code retainPerThread} checkpoints, keeps the newest checkpoint that
+		 * leads into each of the given nodes (one per node), so those rows are never superseded.
+		 * Off by default; only meaningful together with {@link #retainPerThread(int)}.
+		 * <p>
+		 * Rerunning a failed node starts from the checkpoint written right before it. An engine that carries
+		 * the error on to the end of the graph writes new checkpoints behind that one, and a small retention
+		 * window evicts it; the resume then starts from wherever the newest checkpoint points (usually the
+		 * end) and silently produces nothing.
+		 * </p>
+		 *
+		 * @param nodeIds node ids whose newest leading-in checkpoint is kept; blank ids are ignored
+		 * @return this builder
+		 */
+		public Builder retainBeforeNodes(String... nodeIds) {
+			this.retainBeforeNodes = nodeIds == null ? Set.of()
+					: Arrays.stream(nodeIds).filter(Objects::nonNull).filter(id -> !id.isBlank())
+							.collect(Collectors.toCollection(LinkedHashSet::new));
 			return this;
 		}
 

@@ -35,6 +35,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
@@ -424,6 +425,56 @@ public class MysqlSaverTest {
         assertEquals(2, history.size());
         assertEquals(thirdCheckpoint.getId(), history.iterator().next().getId());
         assertTrue(saver.get(config(threadId, firstCheckpoint.getId())).isEmpty());
+    }
+
+    @Test
+    public void testRetainBeforeNodesKeepsNewestCheckpointLeadingIntoEachNode() throws Exception {
+        var plainSaver = MysqlSaver.builder()
+                .createOption(CreateOption.CREATE_OR_REPLACE)
+                .dataSource(DATA_SOURCE)
+                .retainPerThread(4)
+                .build();
+        var pinnedSaver = MysqlSaver.builder()
+                .createOption(CreateOption.CREATE_OR_REPLACE)
+                .dataSource(DATA_SOURCE)
+                .retainPerThread(4)
+                .retainBeforeNodes("llm", " ")
+                .build();
+
+        // 没开保底：第 3 份之后又写了 5 份，它早被挤出去
+        var plainConfig = config("mysql-retain-plain-thread");
+        for (int i = 1; i <= 8; i++) {
+            plainSaver.put(plainConfig, checkpoint("plain-" + i, i == 3 ? "llm" : END, "plain-" + i));
+        }
+        assertEquals(List.of("plain-8", "plain-7", "plain-6", "plain-5"), ids(plainSaver.list(plainConfig)));
+
+        // 开了保底：最近 4 份之外，通向 llm 的那一份（第 3 份）留下来
+        var config = config("mysql-retain-before-thread");
+        for (int i = 1; i <= 8; i++) {
+            pinnedSaver.put(config, checkpoint("n" + i, i == 3 ? "llm" : END, "step-" + i));
+        }
+        assertEquals(List.of("n8", "n7", "n6", "n5", "n3"), ids(pinnedSaver.list(config)));
+
+        // 又有一份通向 llm：保底换成它（本来就在窗口内），第 3 份随之被删
+        pinnedSaver.put(config, checkpoint("n9", "llm", "step-9"));
+        assertEquals(List.of("n9", "n8", "n7", "n6"), ids(pinnedSaver.list(config)));
+
+        // 通向别的节点的检查点不保底
+        pinnedSaver.put(config, checkpoint("n10", END, "step-10"));
+        assertEquals(List.of("n10", "n9", "n8", "n7"), ids(pinnedSaver.list(config)));
+    }
+
+    private static List<String> ids(Collection<Checkpoint> checkpoints) {
+        return checkpoints.stream().map(Checkpoint::getId).toList();
+    }
+
+    private static Checkpoint checkpoint(String id, String nextNodeId, String value) {
+        return Checkpoint.builder()
+                .id(id)
+                .nodeId("agent_1")
+                .nextNodeId(nextNodeId)
+                .state(Map.of("value", value))
+                .build();
     }
 
     private static final class CountingDataSource implements DataSource {
