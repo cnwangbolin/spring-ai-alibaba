@@ -85,7 +85,6 @@ public class HumanInTheLoopHook extends ModelHook implements AsyncNodeActionWith
 			List<AssistantMessage.ToolCall> newToolCalls = new ArrayList<>();
 
 			List<ToolResponseMessage.ToolResponse> responses = new ArrayList<>();
-			ToolResponseMessage rejectedMessage = ToolResponseMessage.builder().responses(responses).build();
 
 			for (AssistantMessage.ToolCall toolCall : assistantMessage.getToolCalls()) {
 				Optional<ToolFeedback> toolFeedbackOpt = interruptionMetadata.toolFeedbacks().stream()
@@ -129,9 +128,11 @@ public class HumanInTheLoopHook extends ModelHook implements AsyncNodeActionWith
 				newMessages.add(new RemoveByHash<>(assistantMessage));
 			}
 
-			// ToolResponseMessages must be added after AssistantMessage
-			if (!rejectedMessage.getResponses().isEmpty()) {
-				newMessages.add(rejectedMessage);
+			// ToolResponseMessages must be added after AssistantMessage.
+			// Build it after the loop: a message built before the loop is based on the still-empty list and
+			// never carries the rejected responses, so the tool node would execute the rejected tool calls.
+			if (!responses.isEmpty()) {
+				newMessages.add(ToolResponseMessage.builder().responses(responses).build());
 			}
 
 			updates.put("messages", newMessages);
