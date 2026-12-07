@@ -230,6 +230,8 @@ public class NodeExecutor extends BaseGraphExecutor {
 		var lastChatResponseRef = new AtomicReference<ChatResponse>(null);
 		var lastGraphResponseRef = new AtomicReference<GraphResponse<NodeOutput>>(null);
 		var upstreamAlreadyEmittedCompletion = new AtomicBoolean(false);
+		// Set once the upstream has failed: by an error signal or by an exception emitted as a data element.
+		var upstreamErrored = new AtomicBoolean(false);
 
 		return rawFlux.filter(element -> {
 				// Don't filter out Exception/Throwable - we need to handle them
@@ -244,6 +246,7 @@ public class NodeExecutor extends BaseGraphExecutor {
 						key, throwable.getMessage(), throwable);
 					GraphResponse<NodeOutput> errorResponse = GraphResponse.error(throwable);
 					lastGraphResponseRef.set(errorResponse);
+					upstreamErrored.set(true);
 					return errorResponse;
 				}
 				if (element instanceof ChatResponse response) {
@@ -325,9 +328,15 @@ public class NodeExecutor extends BaseGraphExecutor {
 				context.doListeners(ERROR, nodeId, new Exception(error));
 				GraphResponse<NodeOutput> errorResponse = GraphResponse.error(error);
 				lastGraphResponseRef.set(errorResponse);
+				upstreamErrored.set(true);
 				return Flux.just(errorResponse);
 			})
 			.concatWith(Flux.defer(() -> {
+				// Stop at the error: the node did not finish, so there is no aggregated result or completion
+				// to emit.
+				if (upstreamErrored.get()) {
+					return Flux.empty();
+				}
 				if (upstreamAlreadyEmittedCompletion.get()) {
 					return Flux.empty();
 				}
@@ -562,6 +571,16 @@ public class NodeExecutor extends BaseGraphExecutor {
 
 			var nodeResultValue = data.resultValue();
 
+			// Stop at the error (2026-12-07): the node did not finish, so its partial output is not merged as a
+			// completed step, no checkpoint is written for it, and the graph does not move on to the next
+			// node. Continuing used to replay the pending work with whatever state existed: when model calls
+			// kept failing, the graph went back to the tool node, ran the pending tool calls again, failed
+			// again, and never stopped. The checkpoint taken before this node is still there; a resume starts
+			// from it.
+			if (data.isError()) {
+				return;
+			}
+
 			if (nodeResultValue.isPresent() && nodeResultValue.get() instanceof InterruptionMetadata) {
 				context.setReturnFromEmbedWithValue(nodeResultValue.get());
 				return;
@@ -610,9 +629,14 @@ public class NodeExecutor extends BaseGraphExecutor {
 			}
 		});
 
-		return processedFlux
-			.concatWith(updateContextMono.thenMany(Flux
-				.just(GraphResponse.continueWith(() -> mainGraphExecutor.execute(context, resultValue)))));
+		return processedFlux.concatWith(Flux.defer(() -> {
+			if (lastData.get() != null && lastData.get().isError()) {
+				// Stop at the error: nothing is continued after a failed node.
+				return Flux.empty();
+			}
+			return updateContextMono.thenMany(Flux
+				.just(GraphResponse.continueWith(() -> mainGraphExecutor.execute(context, resultValue))));
+		}));
 	}
 
 	/**
