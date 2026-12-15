@@ -149,7 +149,7 @@
 
         <poi.version>5.4.0</poi.version>
 
-        <mcp.sdk.version>2.0.0</mcp.sdk.version>
+        <mcp.sdk.version>2.2.0</mcp.sdk.version>
         <opentelemetry.version>1.38.0</opentelemetry.version>
         <a2a-sdk.version>0.2.5.Beta2</a2a-sdk.version>
 
