@@ -56,6 +56,7 @@ import static com.alibaba.cloud.ai.graph.StateGraph.START;
 import static com.alibaba.cloud.ai.graph.action.AsyncNodeAction.node_async;
 import static com.alibaba.cloud.ai.graph.checkpoint.savers.LatestCheckpointCacheTestSupport.enableLatestCheckpointCache;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -87,6 +88,7 @@ public class MysqlSaverTest {
             if (urlFromEnv == null) {
                 @SuppressWarnings("resource")
                 MySQLContainer<?> container = new MySQLContainer<>(MYSQL_IMAGE_NAME)
+                        .withCommand("--log-bin-trust-function-creators=1")
                         .withDatabaseName("testdb")
                         .withUsername("testuser")
                         .withPassword("testpwd");
@@ -128,6 +130,24 @@ public class MysqlSaverTest {
 
     private static RunnableConfig config(String threadId) {
         return RunnableConfig.builder().threadId(threadId).build();
+    }
+
+    @Test
+    void independentSaversFenceAMySqlCheckpointThread() throws Exception {
+        var a = MysqlSaver.builder().dataSource(DATA_SOURCE).build();
+        var b = MysqlSaver.builder().dataSource(DATA_SOURCE).build();
+        var run = config("mysql-execution-lease");
+        RunnableConfig original;
+        try (var first = a.acquireExecutionLease(run)) {
+            original = first.configure(run);
+            a.put(original, checkpoint("first"));
+            assertThrows(IllegalStateException.class, () -> b.acquireExecutionLease(run));
+        }
+        try (var next = b.acquireExecutionLease(run)) {
+            assertThrows(IllegalStateException.class, () -> a.put(original, checkpoint("stale")));
+            b.put(next.configure(run), checkpoint("next"));
+        }
+        assertEquals("next", b.get(run).orElseThrow().getState().get("value"));
     }
 
     private static RunnableConfig config(String threadId, String checkpointId) {
@@ -432,11 +452,13 @@ public class MysqlSaverTest {
         var plainSaver = MysqlSaver.builder()
                 .createOption(CreateOption.CREATE_OR_REPLACE)
                 .dataSource(DATA_SOURCE)
+                .managedCheckpoints(false)
                 .retainPerThread(4)
                 .build();
         var pinnedSaver = MysqlSaver.builder()
                 .createOption(CreateOption.CREATE_OR_REPLACE)
                 .dataSource(DATA_SOURCE)
+                .managedCheckpoints(false)
                 .retainPerThread(4)
                 .retainBeforeNodes("llm", " ")
                 .build();
@@ -543,7 +565,7 @@ public class MysqlSaverTest {
             if (sql.contains("AND c.checkpoint_id = ?")) {
                 checkpointByIdSelects.incrementAndGet();
             }
-            if (sql.contains("DELETE c FROM GRAPH_CHECKPOINT")) {
+            if (sql.contains("DELETE c FROM GRAPH_CHECKPOINT ")) {
                 deleteCheckpointStatements.incrementAndGet();
             }
         }

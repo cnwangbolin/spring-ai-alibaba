@@ -15,11 +15,17 @@
  */
 package com.alibaba.cloud.ai.graph.agent;
 
-import com.alibaba.cloud.ai.graph.OverAllState;
+import com.alibaba.cloud.ai.graph.streaming.RunEvent;
+
+import com.alibaba.cloud.ai.graph.GraphLifecycleListener;
+import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.agent.context.AgentToolContext;
+import com.alibaba.cloud.ai.graph.agent.tool.CancellableAsyncToolCallback;
 import com.alibaba.cloud.ai.graph.agent.tool.StateAwareToolCallback;
+import com.alibaba.cloud.ai.graph.agent.tool.CancellationToken;
 import com.alibaba.cloud.ai.graph.agent.tools.ToolContextHelper;
-import com.alibaba.cloud.ai.graph.exception.GraphRunnerException;
 import com.alibaba.cloud.ai.graph.serializer.AgentInstructionMessage;
 
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -35,11 +41,22 @@ import org.springframework.ai.util.JsonHelper;
 import org.springframework.ai.util.json.schema.JsonSchemaGenerator;
 import org.springframework.util.StringUtils;
 
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
+import static com.alibaba.cloud.ai.graph.agent.tools.ToolContextConstants.AGENT_TOOL_CALL_ID_CONTEXT_KEY;
+import static com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver.THREAD_ID_DEFAULT;
+import static com.alibaba.cloud.ai.graph.internal.node.ResumableSubGraphAction.taskThreadId;
 
 /**
  * Factory class for creating ToolCallback instances for ReactAgent.
@@ -48,6 +65,41 @@ import java.util.Optional;
 public class AgentTool {
 	private static final ToolCallResultConverter CONVERTER = new MessageToolCallResultConverter();
 	private static final JsonHelper jsonHelper = new JsonHelper();
+	private static final AgentToolContext ISOLATED_CONTEXT = AgentToolContext.builder().build();
+
+	public static final String CONTINUATION_CONTEXT_KEY = "_AGENT_TOOL_CONTINUATION_";
+
+	public record Continuation(String threadId, InterruptionMetadata feedback) {
+	}
+
+	/**
+	 * A callback that can pause and consume a continuation. On resume the tool node
+	 * passes the already intercepted arguments and the original continuation key.
+	 */
+	public interface Resumable extends StateAwareToolCallback {
+	}
+
+	public static final class Interrupted extends RuntimeException {
+
+		private final String threadId;
+
+		private final InterruptionMetadata interruption;
+
+		public Interrupted(String threadId, InterruptionMetadata interruption) {
+			super("Agent tool paused for feedback");
+			this.threadId = threadId;
+			this.interruption = interruption;
+		}
+
+		public String threadId() {
+			return threadId;
+		}
+
+		public InterruptionMetadata interruption() {
+			return interruption;
+		}
+
+	}
 
 	/**
 	 * Create a ToolCallback for invoking a ReactAgent as a tool.
@@ -60,6 +112,10 @@ public class AgentTool {
 		return AgentTool.create(agent);
 	}
 
+	public static boolean isAgentTool(ToolCallback callback) {
+		return callback instanceof AgentToolCallback;
+	}
+
 	/**
 	 * Create a ToolCallback that forwards raw tool-call JSON to the agent executor.
 	 * 
@@ -67,6 +123,11 @@ public class AgentTool {
 	 * @return ToolCallback for the ReactAgent
 	 */
 	public static ToolCallback create(ReactAgent agent) {
+		return create(agent, ISOLATED_CONTEXT);
+	}
+
+	/** Creates a delegated tool with explicit parent inputs and child outputs. */
+	public static ToolCallback create(ReactAgent agent, AgentToolContext context) {
 		// Get the original schema from inputSchema or inputType
 		String originalSchema = StringUtils.hasLength(agent.getInputSchema())
 				? agent.getInputSchema()
@@ -79,7 +140,7 @@ public class AgentTool {
 				.description(agent.description())
 				.inputSchema(wrapSchemaInInputParameter(originalSchema));
 
-		return new AgentToolCallback(builder.build(), new AgentToolExecutor(agent));
+		return new AgentToolCallback(builder.build(), new AgentToolExecutor(agent, context));
 	}
 
 	/**
@@ -136,7 +197,7 @@ public class AgentTool {
 		}
 	}
 
-	private static class AgentToolCallback implements StateAwareToolCallback {
+	private static class AgentToolCallback implements CancellableAsyncToolCallback {
 
 		private final ToolDefinition toolDefinition;
 
@@ -160,15 +221,26 @@ public class AgentTool {
 		@Override
 		public String call(String toolInput, ToolContext toolContext) {
 			try {
-				AssistantMessage result = executor.executeAgent(toolInput, toolContext);
-				return CONVERTER.convert(result, AssistantMessage.class);
+				return executor.executeTool(toolInput, toolContext);
 			}
-			catch (ToolExecutionException e) {
+			catch (Interrupted | ToolExecutionException e) {
 				throw e;
 			}
 			catch (RuntimeException e) {
 				throw new ToolExecutionException(toolDefinition, e);
 			}
+		}
+
+		@Override
+		public CompletableFuture<String> callAsync(String arguments, ToolContext context, CancellationToken cancellation) {
+			var result = executor.executeAgentResult(arguments, context)
+					.map(executor::formatResult)
+					.onErrorMap(RuntimeException.class,
+							error -> error instanceof Interrupted || error instanceof ToolExecutionException
+									? error : new ToolExecutionException(toolDefinition, error))
+					.subscribeOn(Schedulers.boundedElastic()).toFuture();
+			cancellation.onCancel(() -> result.cancel(true));
+			return result;
 		}
 
 	}
@@ -180,8 +252,15 @@ public class AgentTool {
 
 		private final ReactAgent agent;
 
+		private final AgentToolContext scope;
+
 		public AgentToolExecutor(ReactAgent agent) {
-			this.agent = agent;
+			this(agent, ISOLATED_CONTEXT);
+		}
+
+		public AgentToolExecutor(ReactAgent agent, AgentToolContext scope) {
+			this.agent = Objects.requireNonNull(agent, "agent must not be null");
+			this.scope = Objects.requireNonNull(scope, "context must not be null");
 		}
 
 		/**
@@ -193,62 +272,125 @@ public class AgentTool {
 		 * @return AssistantMessage the response from the agent
 		 */
 		public AssistantMessage executeAgent(String input, ToolContext toolContext) {
-			// Extract the actual input value from the wrapped JSON structure
-			// The input parameter is wrapped as {"input": "actual_value"}
+			return executeAgentResult(input, toolContext).map(ExecutionResult::answer).block();
+		}
+
+		private String executeTool(String input, ToolContext toolContext) {
+			if (this.scope.outputKeys().isEmpty()) {
+				return CONVERTER.convert(executeAgent(input, toolContext), AssistantMessage.class);
+			}
+			return executeAgentResult(input, toolContext).map(this::formatResult).block();
+		}
+
+		private Mono<ExecutionResult> executeAgentResult(String input, ToolContext toolContext) {
+			return Mono.defer(() -> executeChild(input, toolContext));
+		}
+
+		private Mono<ExecutionResult> executeChild(String input, ToolContext toolContext) {
 			String actualInput = extractInputValue(input);
+			var parent = ToolContextHelper.getConfig(toolContext).orElse(null);
+			var continuation = ToolContextHelper.getMetadata(toolContext, CONTINUATION_CONTEXT_KEY, Continuation.class);
+			var parentState = continuation.isPresent() ? Map.<String, Object>of()
+					: ToolContextHelper.getState(toolContext).map(state -> select(state.data(), this.scope.stateKeys()))
+						.orElseGet(Map::of);
+			var parentMetadata = parent == null ? Map.<String, Object>of()
+					: parent.metadata().map(metadata -> select(metadata, this.scope.metadataKeys())).orElseGet(Map::of);
+			String stateJson = parentState.isEmpty() ? "" : jsonHelper.toJson(parentState);
+			String metadataJson = parentMetadata.isEmpty() ? "" : jsonHelper.toJson(parentMetadata);
+			if ((long) stateJson.length() + metadataJson.length() > this.scope.maxContextCharacters()) {
+				throw new IllegalArgumentException("Delegated context exceeds the configured character limit");
+			}
 
-			// Build the messages list to add
-			// Add instruction first if present, then the user input
-			// Note: We must add all messages at once because cloneState doesn't copy keyStrategies,
-			// so multiple updateState calls would overwrite instead of append
-			List<Message> messagesToAdd = new ArrayList<>();
+			var run = childConfig(toolContext, parent, continuation);
+			if (!metadataJson.isEmpty()) {
+				jsonHelper.fromJsonToMap(metadataJson).forEach(run::addMetadata);
+			}
+			var inputs = continuation.isPresent() ? Map.<String, Object>of() : childInputs(actualInput, stateJson);
+			var childConfig = run.build();
+			boolean streamMessages = childConfig.eventContext().filter(events -> events.options().includeNested())
+					.filter(events -> events.options().channels().contains(RunEvent.Channel.MESSAGES)).isPresent();
+			var childRun = streamMessages ? agent.buildStreamConfig(childConfig) : agent.buildNonStreamConfig(childConfig);
+			return Mono.defer(() -> agent.getAndCompileGraph().stream(inputs, childRun).last())
+					.onErrorMap(error -> buildExecutionException(actualInput, parent,
+							"sub-agent invocation failed", error))
+					.map(output -> new ExecutionResult(requireAssistantMessage(output, childRun, actualInput, parent),
+							select(output.state().data(), this.scope.outputKeys())));
+		}
+
+		private Map<String, Object> childInputs(String actualInput, String stateJson) {
+			List<Message> messages = new ArrayList<>();
 			if (StringUtils.hasLength(agent.instruction())) {
-				messagesToAdd.add(AgentInstructionMessage.builder().text(agent.instruction()).build());
+				messages.add(AgentInstructionMessage.builder().text(agent.instruction()).build());
 			}
-			messagesToAdd.add(new UserMessage(actualInput));
+			if (!stateJson.isEmpty()) {
+				messages.add(new UserMessage("Delegated reference data (JSON):\n" + stateJson));
+			}
+			messages.add(new UserMessage(actualInput));
+			return stateJson.isEmpty() ? Map.of("messages", messages)
+					: Map.of("messages", messages, AgentToolContext.STATE_KEY, jsonHelper.fromJsonToMap(stateJson));
+		}
 
-			Optional<OverAllState> resultState;
-			Optional<RunnableConfig> parentConfigOpt = ToolContextHelper.getConfig(toolContext);
-			try {
-				if (parentConfigOpt.isPresent()) {
-					RunnableConfig parentConfig = parentConfigOpt.get();
-					RunnableConfig subConfig = RunnableConfig.builder(parentConfig)
-							.threadId(parentConfig.threadId()
-									.map(id -> id + "_" + agent.name())
-									.orElseGet(agent::name))
-							.nextNode(null)
-							.checkPointId(null)
-							.build();
-					subConfig.clearContext();
-					resultState = agent.invoke(Map.of("messages", messagesToAdd), subConfig);
-				}
-				else {
-					resultState = agent.invoke(Map.of("messages", messagesToAdd));
-				}
-			}
-			catch (GraphRunnerException e) {
-				throw buildExecutionException(actualInput, parentConfigOpt.orElse(null),
-						"sub-agent invocation failed: " + e.getMessage(), e);
-			}
-			catch (RuntimeException e) {
-				throw buildExecutionException(actualInput, parentConfigOpt.orElse(null),
-						"sub-agent invocation failed: " + e.getMessage(), e);
-			}
+		private RunnableConfig.Builder childConfig(ToolContext context, RunnableConfig parent,
+				Optional<Continuation> continuation) {
+			String threadId = continuation.map(Continuation::threadId).orElseGet(() -> childThreadId(context, parent));
+			var child = RunnableConfig.isolatedChild(parent).threadId(threadId)
+					.addMetadata(RunnableConfig.TASK_ID_METADATA_KEY, threadId);
+			continuation.ifPresent(resume -> child.addHumanFeedback(resume.feedback()));
+			return child;
+		}
 
-			Optional<List> messages = resultState.flatMap(overAllState -> overAllState.value("messages", List.class));
+		private String childThreadId(ToolContext context, RunnableConfig parent) {
+			if (parent != null) {
+				var callId = ToolContextHelper.getMetadata(context, AGENT_TOOL_CALL_ID_CONTEXT_KEY, String.class)
+						.filter(StringUtils::hasText);
+				var dispatch = parent.checkPointId().or(parent::taskId)
+						.or(() -> ToolContextHelper.getState(context)
+								.flatMap(state -> state.value(GraphLifecycleListener.EXECUTION_ID_KEY, String.class)));
+				if (callId.isPresent() && dispatch.isPresent()) {
+					return taskThreadId(parent, agent.name(), dispatch.get() + ":" + callId.get());
+				}
+			}
+			return "task-" + UUID.randomUUID();
+		}
+
+		private static Map<String, Object> select(Map<String, Object> source, List<String> keys) {
+			Map<String, Object> selected = new LinkedHashMap<>();
+			for (String key : keys) {
+				Object value = source.get(key);
+				if (value != null) {
+					selected.put(key, value instanceof Message message ? message.getText() : value);
+				}
+			}
+			return selected;
+		}
+
+		private String formatResult(ExecutionResult result) {
+			String answer = CONVERTER.convert(result.answer(), AssistantMessage.class);
+			return this.scope.outputKeys().isEmpty() ? answer
+					: jsonHelper.toJson(Map.of("answer", answer, "outputs", result.outputs()));
+		}
+
+		private record ExecutionResult(AssistantMessage answer, Map<String, Object> outputs) {
+		}
+
+		private AssistantMessage requireAssistantMessage(NodeOutput output, RunnableConfig run, String actualInput,
+				RunnableConfig parent) {
+			if (output instanceof InterruptionMetadata pause) {
+				throw new Interrupted(run.threadId().orElse(THREAD_ID_DEFAULT), pause);
+			}
+			Optional<List<Message>> messages = output.state().value("messages");
 			if (messages.isPresent()) {
-				@SuppressWarnings("unchecked")
-				List<Message> messageList = (List<Message>) messages.get();
+				List<Message> messageList = messages.get();
 				if (!messageList.isEmpty() && messageList.get(messageList.size() - 1) instanceof AssistantMessage assistantMessage) {
 					return assistantMessage;
 				}
-				throw buildExecutionException(actualInput, parentConfigOpt.orElse(null),
+				throw buildExecutionException(actualInput, parent,
 						"sub-agent returned no assistant message. Last message type: "
 								+ (messageList.isEmpty() ? "<empty>" : messageList.get(messageList.size() - 1).getMessageType()),
 						null);
 			}
 			
-			throw buildExecutionException(actualInput, parentConfigOpt.orElse(null),
+			throw buildExecutionException(actualInput, parent,
 					"sub-agent returned no messages", null);
 		}
 

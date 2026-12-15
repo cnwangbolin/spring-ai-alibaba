@@ -48,7 +48,7 @@ public class FileSystemSaverCacheTest {
 
 	@Test
 	public void shouldLoadLatestCheckpointWhenCacheDisabled() throws Exception {
-		FileSystemSaver saver = FileSystemSaver.builder()
+		FileSystemSaver saver = FileSystemSaver.builder().managedCheckpoints(false)
 				.targetFolder(tempDir)
 				.maxCachedThreads(0)
 				.build();
@@ -64,7 +64,7 @@ public class FileSystemSaverCacheTest {
 
 	@Test
 	public void shouldLoadEvictedLatestCheckpointFromFile() throws Exception {
-		FileSystemSaver saver = FileSystemSaver.builder()
+		FileSystemSaver saver = FileSystemSaver.builder().managedCheckpoints(false)
 				.targetFolder(tempDir)
 				.maxCachedThreads(1)
 				.build();
@@ -82,7 +82,7 @@ public class FileSystemSaverCacheTest {
 
 	@Test
 	public void releaseShouldReturnHistoryAndClearLatestCache() throws Exception {
-		FileSystemSaver saver = FileSystemSaver.builder()
+		FileSystemSaver saver = FileSystemSaver.builder().managedCheckpoints(false)
 				.targetFolder(tempDir)
 				.build();
 		RunnableConfig config = config("thread-1");
@@ -104,8 +104,28 @@ public class FileSystemSaverCacheTest {
 	}
 
 	@Test
+	public void emptyHistoryShouldClearCachedLatestAfterExternalRelease() throws Exception {
+		var writer = FileSystemSaver.builder().managedCheckpoints(false).targetFolder(tempDir).build();
+		var reader = FileSystemSaver.builder().managedCheckpoints(false).targetFolder(tempDir).build();
+		var config = config("shared-thread");
+		var original = checkpoint("original");
+
+		writer.put(config, original);
+		assertEquals(original.getId(), reader.get(config).orElseThrow().getId());
+
+		writer.release(config);
+		assertTrue(reader.list(config).isEmpty());
+		assertTrue(reader.get(config).isEmpty());
+
+		var replacement = checkpoint("replacement");
+		writer.put(config, replacement);
+		assertEquals(replacement.getId(), reader.list(config).iterator().next().getId());
+		assertEquals(replacement.getId(), reader.get(config).orElseThrow().getId());
+	}
+
+	@Test
 	public void shouldRetainOnlyLatestCheckpoints() throws Exception {
-		FileSystemSaver saver = FileSystemSaver.builder()
+		FileSystemSaver saver = FileSystemSaver.builder().managedCheckpoints(false)
 				.targetFolder(tempDir)
 				.build();
 		RunnableConfig config = RunnableConfig.builder()
@@ -131,7 +151,7 @@ public class FileSystemSaverCacheTest {
 
 	@Test
 	public void deleteFileShouldClearLatestCache() throws Exception {
-		FileSystemSaver saver = FileSystemSaver.builder()
+		FileSystemSaver saver = FileSystemSaver.builder().managedCheckpoints(false)
 				.targetFolder(tempDir)
 				.build();
 		RunnableConfig config = config("thread-1");

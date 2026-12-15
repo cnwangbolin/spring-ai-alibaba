@@ -16,6 +16,7 @@
 package com.alibaba.cloud.ai.graph.agent.extension.tools.filesystem;
 
 import com.alibaba.cloud.ai.graph.agent.extension.file.FileInfo;
+import com.alibaba.cloud.ai.graph.agent.extension.interceptor.FilesystemInterceptor;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.annotation.ToolParam;
@@ -59,6 +60,7 @@ public class ListFilesTool implements BiFunction<String, ToolContext, String> {
 			@ToolParam(description = "The directory path to list files from") String path,
 			ToolContext toolContext) {
 		try {
+			FilesystemInterceptor.validatePath(path, null);
 			Path dirPath = Paths.get(path);
 			List<FileInfo> fileInfos = listFilesContent(dirPath, null, false);
 			
@@ -208,10 +210,12 @@ public class ListFilesTool implements BiFunction<String, ToolContext, String> {
 	}
 
 	public static ToolCallback createListFilesToolCallback(String description) {
-		return FunctionToolCallback.builder("ls", new ListFilesTool())
-				.description(description)
-				.inputType(String.class)
-				.build();
+		var tool = new ListFilesTool();
+		return FunctionToolCallback.builder("ls", (Input input, ToolContext context) ->
+				tool.apply(input.path(), context)).description(description).inputType(Input.class).build();
 	}
+	private record Input(@ToolParam(description = "The directory path to list") String path) {
+	}
+
 }
 

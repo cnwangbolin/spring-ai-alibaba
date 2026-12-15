@@ -25,6 +25,17 @@ import java.util.Optional;
 import static java.util.Optional.ofNullable;
 
 public interface BaseCheckpointSaver {
+
+	/** False when an enclosing runtime exclusively owns resumption of this graph. */
+	default boolean supportsIndependentResume() {
+		return true;
+	}
+
+	/**
+	 * Thread used when a {@link RunnableConfig} carries no thread id. Every such call
+	 * reads and writes the same checkpoints, so applications serving more than one
+	 * conversation must set {@link RunnableConfig#threadId()} explicitly.
+	 */
 	String THREAD_ID_DEFAULT = "$default";
 	String CHECKPOINTS_NUM_RETAINED = "checkpoints.numRetained";
 
@@ -60,6 +71,38 @@ public interface BaseCheckpointSaver {
 	RunnableConfig put(RunnableConfig config, Checkpoint checkpoint) throws Exception;
 
 	Tag release(RunnableConfig config) throws Exception;
+
+	/**
+	 * Identifies the checkpoint namespace for coordinating executions within this JVM.
+	 * Savers backed by the same storage can return a shared value.
+	 */
+	default Object executionScope() {
+		return this;
+	}
+
+	/**
+	 * Acquires a backend lease for a durable execution. Implementations may use it
+	 * to coordinate across process boundaries. The caller releases the lease on
+	 * completion, failure or cancellation.
+	 * @param config the thread to lock
+	 * @return the lease
+	 * @throws Exception if the backend cannot acquire the lease
+	 */
+	default ExecutionLease acquireExecutionLease(RunnableConfig config) throws Exception {
+		return () -> { };
+	}
+
+	@FunctionalInterface
+	interface ExecutionLease extends AutoCloseable {
+
+		default RunnableConfig configure(RunnableConfig config) {
+			return config;
+		}
+
+		@Override
+		void close();
+
+	}
 
 	record Tag(String threadId, Collection<Checkpoint> checkpoints) {
 		public Tag(String threadId, Collection<Checkpoint> checkpoints) {

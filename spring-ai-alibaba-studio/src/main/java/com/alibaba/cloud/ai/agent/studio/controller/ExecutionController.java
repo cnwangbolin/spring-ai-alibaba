@@ -40,8 +40,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -49,6 +51,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
+
+import java.util.Set;
 
 /** Controller handling agent execution endpoints. */
 @RestController
@@ -154,6 +158,18 @@ public class ExecutionController {
 	 */
 	@PostMapping(value = "/run_sse", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
 	public Flux<ServerSentEvent<String>> agentRunSse(@RequestBody AgentRunRequest request) {
+		return agentRunSse(request, null);
+	}
+
+	@PostMapping(value = "/run_sse/v2", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+	public Flux<ServerSentEvent<String>> agentRunEventSse(@RequestBody AgentRunRequest request,
+			@RequestParam(name = "reasoning", defaultValue = "false") boolean reasoning,
+			@RequestParam(name = "toolPayload", defaultValue = "false") boolean toolPayload,
+			@RequestParam(name = "stateKey", required = false) Set<String> stateKeys) {
+		return agentRunSse(request, new RunEventSse.Options(reasoning, toolPayload, stateKeys));
+	}
+
+	private Flux<ServerSentEvent<String>> agentRunSse(AgentRunRequest request, RunEventSse.Options options) {
 		if (request.appName == null || request.appName.trim().isEmpty()) {
 			log.warn(
 					"appName cannot be null or empty in SSE request for appName: {}, session: {}",
@@ -178,7 +194,7 @@ public class ExecutionController {
 					.addMetadata("user_id", request.userId)
 					.build();
 
-			return executeAgent(request.newMessage.toUserMessage(), agent, runnableConfig);
+			return executeAgent(request.newMessage.toUserMessage(), agent, runnableConfig, options);
 		}
 		catch (Exception e) {
 			log.error("Error during agent run for session {}", request.threadId, e);
@@ -188,6 +204,18 @@ public class ExecutionController {
 
 	@PostMapping(value = "/resume_sse", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
 	public Flux<ServerSentEvent<String>> agentResumeSse(@RequestBody AgentResumeRequest request) {
+		return agentResumeSse(request, null);
+	}
+
+	@PostMapping(value = "/resume_sse/v2", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+	public Flux<ServerSentEvent<String>> agentResumeEventSse(@RequestBody AgentResumeRequest request,
+			@RequestParam(name = "reasoning", defaultValue = "false") boolean reasoning,
+			@RequestParam(name = "toolPayload", defaultValue = "false") boolean toolPayload,
+			@RequestParam(name = "stateKey", required = false) Set<String> stateKeys) {
+		return agentResumeSse(request, new RunEventSse.Options(reasoning, toolPayload, stateKeys));
+	}
+
+	private Flux<ServerSentEvent<String>> agentResumeSse(AgentResumeRequest request, RunEventSse.Options options) {
 		if (request.appName == null || request.appName.trim().isEmpty()) {
 			log.warn(
 					"appName cannot be null or empty in SSE request for appName: {}, session: {}",
@@ -209,28 +237,13 @@ public class ExecutionController {
 			Agent agent = agentLoader.loadAgent(request.appName);
 
 			InterruptionMetadata.Builder metadataBuilder = InterruptionMetadata.builder();
+			if (StringUtils.hasText(request.getInterruptionId())) {
+				metadataBuilder.interruptionId(request.getInterruptionId());
+			}
 
-			// Convert ToolFeedback from request to InterruptionMetadata.ToolFeedback
-			if (request.toolFeedbacks != null && !request.toolFeedbacks.isEmpty()) {
-				for (ToolRequestConfirmMessageDTO.ToolFeedback toolFeedback : request.toolFeedbacks) {
-					// Convert FeedbackResult from DTO to InterruptionMetadata enum
-					InterruptionMetadata.ToolFeedback.FeedbackResult result =
-							toolFeedback.getResult() != null
-									? InterruptionMetadata.ToolFeedback.FeedbackResult.valueOf(toolFeedback.getResult()
-									.name())
-									: InterruptionMetadata.ToolFeedback.FeedbackResult.APPROVED;
-
-					// Create InterruptionMetadata.ToolFeedback
-					InterruptionMetadata.ToolFeedback feedback = new InterruptionMetadata.ToolFeedback(
-							toolFeedback.getId(),
-							toolFeedback.getName(),
-							toolFeedback.getArguments(),
-							result,
-							toolFeedback.getDescription()
-					);
-
-					metadataBuilder.addToolFeedback(feedback);
-				}
+			if (request.toolFeedbacks != null) {
+				metadataBuilder.toolFeedbacks(request.toolFeedbacks.stream()
+						.map(ToolRequestConfirmMessageDTO.ToolFeedback::toGraphFeedback).toList());
 			}
 
 			RunnableConfig runnableConfig = RunnableConfig.builder()
@@ -239,7 +252,7 @@ public class ExecutionController {
 					.addHumanFeedback(metadataBuilder.build())
 					.build();
 
-			return executeAgent(null, agent, runnableConfig);
+			return executeAgent(null, agent, runnableConfig, options);
 		}
 		catch (Exception e) {
 			log.error("Error during agent run for session {}", request.threadId, e);
@@ -248,7 +261,14 @@ public class ExecutionController {
 	}
 
 	@NonNull
-	private Flux<ServerSentEvent<String>> executeAgent(UserMessage userMessage, Agent agent, RunnableConfig runnableConfig) throws GraphRunnerException {
+	private Flux<ServerSentEvent<String>> executeAgent(UserMessage userMessage, Agent agent, RunnableConfig runnableConfig,
+			RunEventSse.Options options) throws GraphRunnerException {
+
+		if (options != null) {
+			var stream = userMessage == null ? agent.streamEvents("", runnableConfig, options.streamOptions())
+					: agent.streamEvents(userMessage, runnableConfig, options.streamOptions());
+			return RunEventSse.encode(stream, mapper, options);
+		}
 
 		Flux<NodeOutput> agentStream;
 
@@ -327,17 +347,9 @@ public class ExecutionController {
 					// Handle errors from the agent stream and convert to SSE error event
 					log.error("Error occurred during agent stream execution", error);
 
-					// Create error response
-					String errorMessage = error.getMessage() != null ? error.getMessage() : "Unknown error occurred";
-					String errorType = error.getClass().getSimpleName();
-
 					try {
 						// Create a structured error response
-						String errorJson = String.format(
-								"{\"error\":true,\"errorType\":\"%s\",\"errorMessage\":\"%s\"}",
-								errorType.replace("\"", "\\\""),
-								errorMessage.replace("\"", "\\\"").replace("\n", "\\n")
-						);
+						String errorJson = StudioJsonSupport.errorJson(mapper, error);
 
 						// Return the error as an SSE event and complete the stream
 						return Flux.just(

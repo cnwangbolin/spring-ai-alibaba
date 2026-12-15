@@ -16,16 +16,16 @@
 package com.alibaba.cloud.ai.graph.serializer.plain_text.jackson;
 
 import java.io.IOException;
-import java.net.URI;
-import java.util.ArrayList;
-import java.util.Base64;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Array;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+
+import com.alibaba.cloud.ai.graph.serializer.MessagePartsCodec;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -40,9 +40,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.ai.content.Media;
-import org.springframework.core.io.ByteArrayResource;
-import org.springframework.util.MimeType;
 import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
@@ -59,11 +56,19 @@ import com.fasterxml.jackson.databind.ser.std.MapSerializer;
 import com.fasterxml.jackson.databind.ser.std.ObjectArraySerializer;
 import com.fasterxml.jackson.databind.util.BeanUtil;
 import com.fasterxml.jackson.databind.util.TokenBuffer;
+
+import org.springframework.ai.chat.messages.AbstractMessage;
+
 class SerializationHelper {
 
-	static final String METADATA_FIELD = "metadata";
+	static final String PARTS_FIELD = "parts";
 
-	static final String MEDIA_FIELD = "media";
+	static void serializeParts(JsonGenerator gen, AbstractMessage message) throws IOException {
+		gen.writeFieldName(PARTS_FIELD);
+		gen.writeRawValue(MessagePartsCodec.write(message.getParts()));
+	}
+
+	static final String METADATA_FIELD = "metadata";
 
 	static Map<String, Object> deserializeMetadata(ObjectMapper mapper, JsonNode parentNode)
 			throws JsonProcessingException {
@@ -204,7 +209,8 @@ class SerializationHelper {
 								|| propertyWriter.getTypeSerializer() != null
 								|| (propertyValue == null
 										? propertyWriter.hasNullSerializer()
-										: propertyWriter.hasSerializer());
+										: propertyWriter.hasSerializer() && !usesIncompatibleContainerSerializer(
+												provider, propertyWriter, property, propertyValue));
 						if (hasAssignedSerializer) {
 							normalized.putAll(applyPropertyWriter(provider, propertyWriter, record));
 						}
@@ -257,6 +263,25 @@ class SerializationHelper {
 					|| hasIncompatibleValue(declaredType.getContentType(), map.values());
 		}
 		return false;
+	}
+
+	private static boolean usesIncompatibleContainerSerializer(SerializerProvider provider, BeanPropertyWriter writer,
+			BeanPropertyDefinition property, Object value) {
+		Class<?> serializerType = writer.getSerializer().getClass();
+		if (serializerType != CollectionSerializer.class && serializerType != IndexedListSerializer.class
+				&& serializerType != MapSerializer.class) {
+			return false;
+		}
+		var annotations = provider.getAnnotationIntrospector();
+		var accessor = property.getAccessor();
+		// Jackson can prebind a stock container serializer to the declared element
+		// type, even when older checkpoint metadata carries map-shaped elements.
+		return annotations.findSerializer(accessor) == null
+				&& annotations.findContentSerializer(accessor) == null
+				&& annotations.findKeySerializer(accessor) == null
+				&& annotations.findSerializationConverter(accessor) == null
+				&& annotations.findSerializationContentConverter(accessor) == null
+				&& hasIncompatibleContainerValue(property.getPrimaryType(), value);
 	}
 
 	private static boolean hasIncompatibleValue(JavaType declaredType, Collection<?> values) {
@@ -488,84 +513,6 @@ class SerializationHelper {
 			}
 		}
 		return false;
-	}
-
-	/**
-	 * 序列化多模态 media 列表（图片等），防止 cloneState 深拷贝时丢失。
-	 * <p>
-	 * 每个 Media 序列化为 {mimeType, name, id, data(base64)|url}。
-	 * 优先用 base64 序列化字节数据（适用于 ByteArrayResource），
-	 * 字节读取失败时降级为 URL（适用于 URI 类型的 Media）。
-	 * </p>
-	 */
-	static void serializeMediaList(JsonGenerator gen, List<Media> mediaList) throws IOException {
-		if (mediaList == null || mediaList.isEmpty()) {
-			return;
-		}
-		gen.writeArrayFieldStart(MEDIA_FIELD);
-		for (Media media : mediaList) {
-			gen.writeStartObject();
-			if (media.getMimeType() != null) {
-				gen.writeStringField("mimeType", media.getMimeType().toString());
-			}
-			if (media.getName() != null) {
-				gen.writeStringField("name", media.getName());
-			}
-			if (media.getId() != null) {
-				gen.writeStringField("id", media.getId());
-			}
-			try {
-				byte[] bytes = media.getDataAsByteArray();
-				if (bytes != null && bytes.length > 0) {
-					gen.writeStringField("data", Base64.getEncoder().encodeToString(bytes));
-				}
-			}
-			catch (Exception e) {
-				Object data = media.getData();
-				if (data instanceof URI uri) {
-					gen.writeStringField("url", uri.toString());
-				}
-			}
-			gen.writeEndObject();
-		}
-		gen.writeEndArray();
-	}
-
-	/**
-	 * 反序列化多模态 media 列表，从 base64 字节或 URL 恢复 Media 对象。
-	 */
-	static List<Media> deserializeMediaList(JsonNode parentNode) {
-		List<Media> mediaList = new ArrayList<>();
-		if (parentNode == null) {
-			return mediaList;
-		}
-		var mediaArrayNode = parentNode.findValue(MEDIA_FIELD);
-		if (mediaArrayNode == null || !mediaArrayNode.isArray() || mediaArrayNode.isEmpty()) {
-			return mediaList;
-		}
-		for (JsonNode mediaNode : mediaArrayNode) {
-			try {
-				String mimeTypeStr = mediaNode.has("mimeType") ? mediaNode.get("mimeType").asText()
-						: "application/octet-stream";
-				MimeType mimeType = MimeType.valueOf(mimeTypeStr);
-				Media media;
-				if (mediaNode.has("data")) {
-					byte[] bytes = Base64.getDecoder().decode(mediaNode.get("data").asText());
-					media = new Media(mimeType, new ByteArrayResource(bytes));
-				}
-				else if (mediaNode.has("url")) {
-					media = new Media(mimeType, URI.create(mediaNode.get("url").asText()));
-				}
-				else {
-					continue;
-				}
-				mediaList.add(media);
-			}
-			catch (Exception e) {
-				// 单个 media 反序列化失败不影响其他 media 和消息本身
-			}
-		}
-		return mediaList;
 	}
 
 }

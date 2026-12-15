@@ -151,6 +151,9 @@ public class MysqlSaverConcurrencyTest {
 		for (int i = 0; i < replicas; i++) {
 			savers[i] = MysqlSaver.builder()
 				.createOption(i == 0 ? CreateOption.CREATE_OR_REPLACE : CreateOption.CREATE_IF_NOT_EXISTS)
+				// The KLD behaviour under test lives in the two-table storage, so the saver is pinned
+				// to it; a fresh database would otherwise activate managed checkpoints.
+				.managedCheckpoints(false)
 				.dataSource(DATA_SOURCE)
 				.build();
 		}
@@ -220,7 +223,7 @@ public class MysqlSaverConcurrencyTest {
 
 	@Test
 	public void initTablesCreatesIndexOnThreadName() throws Exception {
-		MysqlSaver.builder().createOption(CreateOption.CREATE_IF_NOT_EXISTS).dataSource(DATA_SOURCE).build();
+		MysqlSaver.builder().createOption(CreateOption.CREATE_IF_NOT_EXISTS).managedCheckpoints(false).dataSource(DATA_SOURCE).build();
 
 		// Every statement of this saver looks threads up by thread_name; without an index
 		// those lookups scan (and lock) the whole table.
@@ -237,6 +240,7 @@ public class MysqlSaverConcurrencyTest {
 	public void updatesKeepTheCheckpointInPlace() throws Exception {
 		var saver = MysqlSaver.builder()
 			.createOption(CreateOption.CREATE_OR_REPLACE)
+			.managedCheckpoints(false)
 			.dataSource(DATA_SOURCE)
 			.maxCachedThreads(0)
 			.build();
