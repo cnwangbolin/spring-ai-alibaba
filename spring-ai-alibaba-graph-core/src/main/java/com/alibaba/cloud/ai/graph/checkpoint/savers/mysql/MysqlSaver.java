@@ -41,6 +41,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -123,6 +124,7 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			   thread_id VARCHAR(36) PRIMARY KEY,
 			   thread_name VARCHAR(255),
 			   is_released BOOLEAN DEFAULT FALSE NOT NULL,
+			   tenant_code VARCHAR(64) NOT NULL DEFAULT 'kld',
 			   active_thread_name VARCHAR(255) GENERATED ALWAYS AS (
 			       CASE WHEN is_released = FALSE THEN thread_name ELSE NULL END
 			   ) STORED
@@ -152,12 +154,29 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			   next_node_id VARCHAR(255),
 			   state_data JSON NOT NULL,
 			   saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			   tenant_code VARCHAR(64) NOT NULL DEFAULT 'kld',
 			
 			   CONSTRAINT GRAPH_FK_THREAD
 			       FOREIGN KEY(thread_id)
 			       REFERENCES GRAPH_THREAD(thread_id)
 			       ON DELETE CASCADE
 			)""";
+
+	private static final String UPSERT_THREAD_WITH_TENANT = """
+			INSERT INTO GRAPH_THREAD (thread_id, thread_name, is_released, tenant_code)
+			VALUES (?, ?, FALSE, ?)
+			ON DUPLICATE KEY UPDATE thread_id = thread_id
+			""";
+
+	private static final String INSERT_CHECKPOINT_WITH_TENANT = """
+			INSERT INTO GRAPH_CHECKPOINT(checkpoint_id, thread_id, node_id, next_node_id, state_data, tenant_code)
+			VALUES (?, ?, ?, ?, ?, ?)
+			""";
+
+	private static final String INSERT_REPLACEMENT_CHECKPOINT_WITH_TENANT = """
+			INSERT INTO GRAPH_CHECKPOINT(checkpoint_seq, checkpoint_id, thread_id, node_id, next_node_id, state_data, saved_at, tenant_code)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			""";
 
 	private static final String DROP_CHECKPOINT_TABLE = "DROP TABLE IF EXISTS GRAPH_CHECKPOINT";
 	private static final String DROP_THREAD_TABLE = "DROP TABLE IF EXISTS GRAPH_THREAD";
@@ -333,6 +352,25 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 	private final int retainPerThread;
 	/** Node ids whose newest leading-in checkpoint is never superseded; empty when the option is off */
 	private final Set<String> retainBeforeNodes;
+
+	/**
+	 * 租户编码的来源（KLD 定制，2026-12-15）。设置以后，线程行和检查点行都带上 {@code tenant_code} 列；
+	 * 没有设置时和原来完全一样（不带这一列，由数据库默认值兜底）。多租户平台按当前线程上的登录态给出租户。
+	 */
+	private volatile Supplier<String> tenantCodeSupplier;
+
+	public void setTenantCodeSupplier(Supplier<String> supplier) {
+		this.tenantCodeSupplier = supplier;
+	}
+
+	private String withTenant(String plain, String withTenant) {
+		return tenantCodeSupplier == null ? plain : withTenant;
+	}
+
+	private String tenantCode() {
+		Supplier<String> supplier = tenantCodeSupplier;
+		return supplier == null ? null : supplier.get();
+	}
 
 	/**
 	 * Private constructor used by the builder to create a new instance of
@@ -681,12 +719,16 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 		try (Connection ignored = conn = dataSource.getConnection()) {
 			conn.setAutoCommit(false);
 
-			try (PreparedStatement upsertStatement = conn.prepareStatement(UPSERT_THREAD);
+			try (PreparedStatement upsertStatement = conn.prepareStatement(withTenant(UPSERT_THREAD, UPSERT_THREAD_WITH_TENANT));
 					PreparedStatement selectThreadStatement = conn.prepareStatement(SELECT_ACTIVE_THREAD_ID);
-					PreparedStatement insertCheckpointStatement = conn.prepareStatement(INSERT_CHECKPOINT)) {
+					PreparedStatement insertCheckpointStatement = conn.prepareStatement(withTenant(INSERT_CHECKPOINT, INSERT_CHECKPOINT_WITH_TENANT))) {
 
 				upsertStatement.setString(1, UUID.randomUUID().toString());
 				upsertStatement.setString(2, threadName);
+				String tenantForThread = tenantCode();
+				if (tenantForThread != null) {
+					upsertStatement.setString(3, tenantForThread);
+				}
 				upsertStatement.execute();
 
 				// The upsert above guarantees an active row with this name in the current
@@ -706,6 +748,10 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 				insertCheckpointStatement.setString(3, checkpoint.getNodeId());
 				insertCheckpointStatement.setString(4, checkpoint.getNextNodeId());
 				insertCheckpointStatement.setString(5, encodeState(checkpoint.getState()));
+				String tenantForCheckpoint = tenantCode();
+				if (tenantForCheckpoint != null) {
+					insertCheckpointStatement.setString(6, tenantForCheckpoint);
+				}
 				insertCheckpointStatement.execute();
 
 				if (retainPerThread > 0) {
@@ -842,7 +888,7 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 			}
 
 			try (PreparedStatement deleteStatement = conn.prepareStatement(DELETE_CHECKPOINT_BY_ID);
-					PreparedStatement insertStatement = conn.prepareStatement(INSERT_REPLACEMENT_CHECKPOINT)) {
+					PreparedStatement insertStatement = conn.prepareStatement(withTenant(INSERT_REPLACEMENT_CHECKPOINT, INSERT_REPLACEMENT_CHECKPOINT_WITH_TENANT))) {
 				deleteStatement.setString(1, checkpointId);
 				int rowsAffected = deleteStatement.executeUpdate();
 				if (rowsAffected == 0) {
@@ -857,6 +903,10 @@ public class MysqlSaver extends AbstractJdbcCheckpointSaver {
 				insertStatement.setString(5, checkpoint.getNextNodeId());
 				insertStatement.setString(6, encodedState);
 				insertStatement.setTimestamp(7, savedAt);
+				String tenantForReplacement = tenantCode();
+				if (tenantForReplacement != null) {
+					insertStatement.setString(8, tenantForReplacement);
+				}
 				insertStatement.execute();
 			}
 
