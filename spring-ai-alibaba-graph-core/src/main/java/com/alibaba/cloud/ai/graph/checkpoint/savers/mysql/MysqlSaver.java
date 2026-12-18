@@ -531,12 +531,26 @@ public class MysqlSaver extends JdbcManagedCheckpointSaver {
 	 * median 58 KB, p90 192 KB per row).
 	 */
 	private String encodeState(Checkpoint checkpoint) throws IOException {
-		byte[] binaryData = stateSerializer.dataToBytes(checkpoint.bareStateForStorage());
+		byte[] binaryData = canWriteBareState(checkpoint)
+				? stateSerializer.dataToBytes(checkpoint.bareStateForStorage())
+				: checkpoint.stateBytesForStorage(stateSerializer);
 		if (compressState && binaryData.length >= compressThresholdBytes) {
 			binaryData = gzip(binaryData);
 		}
 		var base64Data = Base64.getEncoder().encodeToString(binaryData);
 		return format("{\"binaryPayload\": \"%s\"}", base64Data);
+	}
+
+	/**
+	 * Whether this checkpoint fits the published (bare) format. Interrupt checkpoints (tool approval,
+	 * human in the loop) carry the pending interruption in runtime data, which the bare format cannot
+	 * hold: those are written in the versioned format instead. Every other checkpoint stays bare so
+	 * replicas still running the previous code, and a rollback to it, keep reading them. Reading accepts
+	 * both ({@code Checkpoint.Builder#stateFromBytes}).
+	 */
+	private static boolean canWriteBareState(Checkpoint checkpoint) {
+		return !checkpoint.hasExternalFormat()
+				&& com.alibaba.cloud.ai.graph.GraphRunnerContext.canWriteBareCheckpoint(checkpoint.runtimeData());
 	}
 
 	private static byte[] gzip(byte[] data) throws IOException {
