@@ -160,13 +160,17 @@ final class RequestToolScope {
 		}
 		// A checkpoint stores bindings only for tools registered on the agent. Request
 		// closures supplied by advisors/interceptors cannot be reconstructed by name.
-		if (marker.get("bindings") instanceof Map<?, ?> bindings && bindings.get(name) instanceof String signature) {
-			var callback = registeredCallback.get();
-			if (callback != null && binding(callback).equals(signature)) {
-				return callback;
-			}
+		String signature = marker.get("bindings") instanceof Map<?, ?> bindings
+				&& bindings.get(name) instanceof String stored ? stored : null;
+		var callback = registeredCallback.get();
+		if (callback == null) {
+			return null;
 		}
-		return null;
+		// KLD 2026-12-19: a tool the request only had through an advisor or interceptor (Apex loads its
+		// platform operations on demand) has no stored binding. The host may register that tool on the agent
+		// before resuming (after the user's approval), and then the call must resolve. A recorded binding
+		// still has to match, so a replaced implementation is never picked up.
+		return signature != null && !binding(callback).equals(signature) ? null : callback;
 	}
 
 	static void clear(AssistantMessage message, RunnableConfig config) {
